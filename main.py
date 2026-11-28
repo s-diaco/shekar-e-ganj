@@ -1,90 +1,71 @@
 # %%
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
+import json
 import pathlib
 import time
 import requests
 from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 from bs4 import BeautifulSoup
-import imagehash
+import numpy as np
 from PIL import Image
 
-# constants
-SLEEP_SCROLL_TIME = 3
-TOTAL_SCROLL_TIME = 300
-PRODUCT_PAGE_LOAD_TIME = 2
-MAX_IMAGE_LOAD_RETRIES = 2
-REF_IMAGE_PATH = "ref_images/iphone.jpg"
-HASHDIFF_CUT_OFF = 5
-START_PAGE = 1
-TOTAL_PAGES = 5
+try:
+    from IPython.display import display
+except ImportError:
+    display = print
 
-# Enter page address
-dynamic_url = (
-    "https://www.digikala.com/search/category-home-and-kitchen/product-list/?sort=7"
-)
+CONFIG = json.loads(pathlib.Path("config.json").read_text(encoding="utf-8"))
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 
 
 # %% Helper functions
 
 
-def get_product_urls(driver, dynamic_url: str, start_page=None, num_pages=None):
+def get_product_urls(driver, dynamic_url: str, num_pages=None):
     all_product_links = []
+    all_photos = []
+    total_loaded = 0
+    total_unavailable = 0
+    seen_urls = set()
+
     if num_pages is None:
         driver.get(dynamic_url)
         print("waiting to load product list")
-        # time.sleep(20)
         links = scroll_down_gradual(driver=driver)
         all_product_links = [
             link["href"] for link in links if "product" in link["href"]
         ]
         print(f"found {len(all_product_links)} products.")
-        photo_list, loaded_images, unavailable_images = get_product_images(
-            driver=driver, product_codes=all_product_links
+        all_photos, total_loaded, total_unavailable = get_product_images(
+            driver=driver, product_codes=all_product_links, seen_urls=seen_urls
         )
     else:
         for page_no in range(1, num_pages + 1):
             driver.get(f"{dynamic_url}&page={page_no}")
             print(f"Page {page_no}. waiting to load product list")
-            # time.sleep(20)
             links = scroll_down_gradual(driver=driver)
             new_links = [link["href"] for link in links if "product" in link["href"]]
             all_product_links += new_links
-            print(f"found {len(links)} new products. Total: {len(all_product_links)}")
-            photo_list, loaded_images, unavailable_images = get_product_images(
-                driver=driver, product_codes=new_links
+            print(f"found {len(new_links)} new products. Total: {len(all_product_links)}")
+            photos, loaded, unavailable = get_product_images(
+                driver=driver, product_codes=new_links, seen_urls=seen_urls
             )
-    # print(*all_links, sep="\n")
-    return all_product_links, photo_list, loaded_images, unavailable_images
-
-
-def scroll_down(driver):
-    """A method for scrolling the page."""
-
-    # Get scroll height.
-    last_height = driver.execute_script("return document.body.scrollHeight")
-
-    while True:
-        total_time = 0
-        # Scroll down to the bottom.
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-
-        # Wait to load the page.
-        time.sleep(SLEEP_SCROLL_TIME)
-
-        # Calculate new scroll height and compare with last scroll height.
-        new_height = driver.execute_script("return document.body.scrollHeight")
-
-        if (new_height == last_height) or (total_time > TOTAL_SCROLL_TIME):
-
-            break
-
-        last_height = new_height
-        total_time += SLEEP_SCROLL_TIME
+            all_photos += photos
+            total_loaded += loaded
+            total_unavailable += unavailable
+    return all_product_links, all_photos, total_loaded, total_unavailable
 
 
 def scroll_down_gradual(driver):
     """A method for scrolling the page."""
+    sleep_time = CONFIG["sleep_scroll_time"]
+    max_scroll_time = CONFIG["total_scroll_time"]
 
     # Get scroll height.
     last_height = driver.execute_script("return document.body.scrollHeight")
@@ -94,25 +75,24 @@ def scroll_down_gradual(driver):
     links = []
     while True:
         # Scroll down to the bottom.
-        # driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         driver.execute_script(f"window.scrollTo(0, {scroll_to});")
 
         # Wait to load the page.
-        time.sleep(SLEEP_SCROLL_TIME)
+        time.sleep(sleep_time)
 
         # Calculate new scroll height and compare with last scroll height.
         new_height = driver.execute_script("return document.body.scrollHeight")
-        if (new_height - scroll_to) > 1000:
-            scroll_to += 1000
+        if (new_height - scroll_to) > 2000:
+            scroll_to += 2000
 
-        if ((new_height == last_height) and ((new_height - scroll_to) < 999)) or (
-            total_time > TOTAL_SCROLL_TIME
+        if ((new_height == last_height) and ((new_height - scroll_to) < 1999)) or (
+            total_time > max_scroll_time
         ):
 
             break
 
         last_height = new_height
-        total_time += SLEEP_SCROLL_TIME
+        total_time += sleep_time
 
     # Get the page source (including JavaScript-rendered content)
     page_source = driver.page_source
@@ -124,127 +104,219 @@ def scroll_down_gradual(driver):
     return links
 
 
-def compare_tierce_images(pil_image):
-    # Convert cv2Img from OpenCV format to PIL format
-    # pilImg = cv2.cvtColor(cv2Img, cv2.COLOR_BGR2RGB)
+def extract_background_features(pil_image, size=(480, 480), border=25):
+    """Extract color and directional texture features from the outer border."""
+    resized = pil_image.convert("RGB").resize(size, Image.Resampling.NEAREST)
+    arr = np.asarray(resized, dtype=np.float32)
 
-    # get first and last third of the image
-    w, h = pil_image.size
-    first_tierce = pil_image.crop((0, 0, w / 3, h / 3))
-    last_tierce = pil_image.crop((w * 0.66, h * 0.66, w, h))
+    strips = [
+        arr[:border, :, :],
+        arr[-border:, :, :],
+        arr[:, :border, :],
+        arr[:, -border:, :],
+    ]
+    border_pixels = np.concatenate([s.reshape(-1, 3) for s in strips], axis=0)
+    mean_rgb = border_pixels.mean(axis=0)
+    std_rgb = border_pixels.std(axis=0)
 
-    ref_image = Image.open(REF_IMAGE_PATH)
+    gray_top = arr[:border, :, :].mean(axis=2)
+    gray_bot = arr[-border:, :, :].mean(axis=2)
+    h_diff = 0.5 * (
+        np.abs(np.diff(gray_top, axis=1)).mean()
+        + np.abs(np.diff(gray_bot, axis=1)).mean()
+    )
+    v_diff = 0.5 * (
+        np.abs(np.diff(gray_top, axis=0)).mean()
+        + np.abs(np.diff(gray_bot, axis=0)).mean()
+    )
+    return mean_rgb, std_rgb, float(h_diff), float(v_diff)
 
-    # get first and last third of the ref_image
-    w, h = ref_image.size
-    first_ref_tierce = ref_image.crop((0, 0, w / 3, h / 3))
-    last_ref_tierce = ref_image.crop((w * 0.66, h * 0.66, w, h))
 
-    # Get the average hashes of both images
-    hash00 = imagehash.average_hash(first_tierce)
-    hash01 = imagehash.average_hash(first_ref_tierce)
-    hash_diff = hash00 - hash01  # Finds the distance between the hashes of images
-    if hash_diff < HASHDIFF_CUT_OFF:
-        print(f"These images are similar! hashdiff: {hash_diff}")
-        return True
-    else:
-        print(f"Images are not similar. hashdiff: {hash_diff}")
+def load_reference_backgrounds(ref_dir=None):
+    """Load background features for all reference images in ref_images."""
+    if ref_dir is None:
+        ref_dir = CONFIG["ref_images_dir"]
+    refs = []
+    for path in sorted(pathlib.Path(ref_dir).iterdir()):
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            with Image.open(path) as ref_img:
+                refs.append((path.name, extract_background_features(ref_img)))
+    if not refs:
+        raise FileNotFoundError(f"No reference images found in {ref_dir}")
+    return refs
 
-    # Get the average hashes of both images
-    hash10 = imagehash.average_hash(last_tierce)
-    hash11 = imagehash.average_hash(last_ref_tierce)
-    hash_diff = hash10 - hash11  # Finds the distance between the hashes of images
-    if hash_diff < HASHDIFF_CUT_OFF:
-        print(f"Found similar images! hashdiff: {hash_diff}")
-        return True
-    else:
-        print(f"Images are not similar. hashdiff: {hash_diff}")
+
+REF_BACKGROUNDS = load_reference_backgrounds()
+
+
+def match_background(pil_image, verbose=True):
+    """Return True if pil_image's border background matches any reference image."""
+    m, s, h, v = extract_background_features(pil_image)
+    for ref_name, (rm, rs, rh, rv) in REF_BACKGROUNDS:
+        mean_dist = float(np.linalg.norm(m - rm))
+        std_dist = float(np.linalg.norm(s - rs))
+        h_ratio = min(h, rh) / max(h, rh, 1e-5)
+        v_ratio = min(v + 1.0, rv + 1.0) / max(v + 1.0, rv + 1.0)
+
+        if (
+            mean_dist < CONFIG["bg_mean_dist_max"]
+            and std_dist < CONFIG["bg_std_dist_max"]
+            and h_ratio > CONFIG["bg_h_ratio_min"]
+            and v_ratio > CONFIG["bg_v_ratio_min"]
+        ):
+            if verbose:
+                print(
+                    f"Background matched ({ref_name})! "
+                    f"mean_d={mean_dist:.1f}, std_d={std_dist:.1f}, h={h:.1f}, v={v:.1f}"
+                )
+            return True
+
+    if verbose:
+        print(
+            f"Background did not match. h={h:.1f}, v={v:.1f}, "
+            f"mean_rgb=({m[0]:.0f},{m[1]:.0f},{m[2]:.0f})"
+        )
+    return False
+
+
+def verify_background_matcher(
+    ref_dir=None, not_matched_dir="images_not_matched"
+):
+    """Verify matcher accepts all ref_images and rejects all images_not_matched."""
+    if ref_dir is None:
+        ref_dir = CONFIG["ref_images_dir"]
+    ref_files = [
+        p
+        for p in sorted(pathlib.Path(ref_dir).iterdir())
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    ]
+    for path in ref_files:
+        with Image.open(path) as img:
+            if not match_background(img, verbose=False):
+                raise AssertionError(
+                    f"Self-check failed: reference image {path} did not match."
+                )
+
+    neg_files = []
+    neg_path = pathlib.Path(not_matched_dir)
+    if neg_path.is_dir():
+        neg_files = [
+            p
+            for p in sorted(neg_path.iterdir())
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        ]
+        for path in neg_files:
+            with Image.open(path) as img:
+                if match_background(img, verbose=False):
+                    raise AssertionError(
+                        f"Self-check failed: non-matching image {path} matched falsely."
+                    )
+
+    print(
+        f"Self-check passed: {len(ref_files)} ref_images matched, "
+        f"{len(neg_files)} images_not_matched rejected."
+    )
+
+
+def _check_and_save_image(session, img_data, index):
+    """Download one image, check its background, and save if matched."""
+    product_code, image_url = img_data
+    max_retries = CONFIG["max_image_load_retries"]
+    save_not_matched = CONFIG["save_not_matched"]
+    for attempt in range(max_retries + 1):
+        try:
+            response = session.get(image_url, timeout=10)
+            if response.status_code == 200:
+                image = Image.open(BytesIO(response.content))
+                if match_background(pil_image=image):
+                    image.convert("RGB").save(f"images/{product_code}.jpg")
+                    display(image)
+                elif save_not_matched:
+                    image.convert("RGB").save(
+                        f"images_not_matched/img-{index}_{product_code}.jpg"
+                    )
+                return True
+        except Exception:
+            if attempt == max_retries:
+                print(f"image load error for {product_code}. Skipping...")
     return False
 
 
 # %% load every product page and get photo addresses
-def get_product_images(driver, product_codes: list):
+def get_product_images(driver, product_codes: list, seen_urls=None):
+    if seen_urls is None:
+        seen_urls = set()
     photo_list = []
     unavailable_images = 0
     loaded_images = 0
+    wait_timeout = CONFIG["product_page_wait_timeout"]
+    workers = CONFIG["download_workers"]
+
+    pathlib.Path("images").mkdir(parents=True, exist_ok=True)
+    if CONFIG["save_not_matched"]:
+        pathlib.Path("images_not_matched").mkdir(parents=True, exist_ok=True)
+
     for link in product_codes:
         product_url = f"https://www.digikala.com{link}"
         product_code = product_url[product_url.find("/product/") + len("/product/") :]
         product_code = product_code[: product_code.find("/")]
         driver.get(product_url)
-        print("waiting to load product photos")
-        time.sleep(PRODUCT_PAGE_LOAD_TIME)
-        print("waiting ended.")
-        product_page = driver.page_source
-        product_soup = BeautifulSoup(product_page, "html.parser")
+        try:
+            WebDriverWait(driver, wait_timeout).until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR, "img.w-full[src*='digikala-products']")
+                )
+            )
+        except TimeoutException:
+            pass
+
+        pics = driver.find_elements(
+            By.CSS_SELECTOR, "img.w-full[src*='digikala-products']"
+        )
         product_pics = []
-        pics = product_soup.find_all("img", {"class": ["w-full"]})
-        product_pics = [
-            (product_code, photo["src"])
-            for photo in pics
-            if "digikala-products" in photo["src"]
-        ]
-        print(f"{len(product_pics)} photos found for product {link}.")
-        print(*product_pics, sep="\n")
+        for photo in pics:
+            src = photo.get_attribute("src")
+            if src and "digikala-products" in src and src not in seen_urls:
+                seen_urls.add(src)
+                product_pics.append((product_code, src))
+
+        print(f"{len(product_pics)} new photos found for product {product_code}.")
         photo_list += product_pics
-        # load and print images
-        for img_data in product_pics:
-            (product_code, image_url) = img_data
-            print(f"Loading Photo for: {product_code}:")
-            attempts = 0
-            pathlib.Path("images").mkdir(parents=True, exist_ok=True)
-            pathlib.Path("images_not_matched").mkdir(parents=True, exist_ok=True)
-            while True:
-                try:
-                    response = requests.get(image_url)
-                    if response.status_code == 200:
-                        image_data = BytesIO(response.content)
-                        image = Image.open(image_data)
-                        # plt.figure(figsize=(3, 3))
-                        # image = imread(image_url)
-                        # pimage = Image.open(f"images/{product_code}.jpg")
-                        # pil_image = Image.fromarray(image)
-                        if compare_tierce_images(pil_image=image):
-                            image.save(f"images/{product_code}.jpg")
-                            # plt.imshow(image)
-                            # plt.axis("off")
-                            # plt.show()
-                            display(image)
-                        else:
-                            image.save(
-                                f"images_not_matched/img-{loaded_images}_{product_code}.jpg"
-                            )
+
+    if photo_list:
+        with requests.Session() as session:
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=workers, pool_maxsize=workers
+            )
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(_check_and_save_image, session, img_data, idx)
+                    for idx, img_data in enumerate(photo_list)
+                ]
+                for future in as_completed(futures):
+                    if future.result():
                         loaded_images += 1
-                        break
-                except:
-                    if attempts > MAX_IMAGE_LOAD_RETRIES:
-                        print(
-                            f"image load error for {product_code}. Loading Noxt Image..."
-                        )
-                        unavailable_images += 1
-                        break
                     else:
-                        print(f"image load error for {product_code}. retrying...")
-                        attempts += 1
+                        unavailable_images += 1
+
     return photo_list, loaded_images, unavailable_images
 
 
-# %%
-# test_img = Image.open("ref_images/galaxy_code.jpg")
-# compare_tierce_images(test_img)
-
 # %% start
+verify_background_matcher()
+
 options = Options()
 options.add_argument("--headless=new")
-# options.binary_location='/usr/bin/chromedriver'
+options.page_load_strategy = "eager"
 driver = webdriver.Chrome(options=options)
 print("Headless Chrome Initialized")
 
 product_codes, photo_list, loaded_images, unavailable_images = get_product_urls(
     driver=driver,
-    dynamic_url=dynamic_url,
-    start_page=START_PAGE,
-    num_pages=TOTAL_PAGES,
+    dynamic_url=CONFIG["dynamic_url"],
+    num_pages=CONFIG["total_pages"],
 )
 # %% Clean up selenium driver
 driver.quit()
