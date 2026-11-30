@@ -15,6 +15,8 @@ from bs4 import BeautifulSoup
 import numpy as np
 from PIL import Image
 
+from ocr import extract_text_from_image
+
 try:
     from IPython.display import display
 except ImportError:
@@ -27,30 +29,40 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 # %% Helper functions
 
 
-def get_product_urls(driver, dynamic_url: str, num_pages=None):
+def _dedupe_product_links(links, seen_products):
+    """Return unseen product hrefs in order and record them in seen_products."""
+    unique_links = []
+    for link in links:
+        href = link.get("href", "")
+        if "product" in href and href not in seen_products:
+            seen_products.add(href)
+            unique_links.append(href)
+    return unique_links
+
+
+def get_product_urls(driver, dynamic_url: str, num_pages=None, start_page: int = 1):
     all_product_links = []
     all_photos = []
     total_loaded = 0
     total_unavailable = 0
     seen_urls = set()
+    seen_products = set()
 
     if num_pages is None:
         driver.get(dynamic_url)
         print("waiting to load product list")
         links = scroll_down_gradual(driver=driver)
-        all_product_links = [
-            link["href"] for link in links if "product" in link["href"]
-        ]
+        all_product_links = _dedupe_product_links(links, seen_products)
         print(f"found {len(all_product_links)} products.")
         all_photos, total_loaded, total_unavailable = get_product_images(
             driver=driver, product_codes=all_product_links, seen_urls=seen_urls
         )
     else:
-        for page_no in range(1, num_pages + 1):
+        for page_no in range(start_page, start_page + num_pages):
             driver.get(f"{dynamic_url}&page={page_no}")
             print(f"Page {page_no}. waiting to load product list")
             links = scroll_down_gradual(driver=driver)
-            new_links = [link["href"] for link in links if "product" in link["href"]]
+            new_links = _dedupe_product_links(links, seen_products)
             all_product_links += new_links
             print(f"found {len(new_links)} new products. Total: {len(all_product_links)}")
             photos, loaded, unavailable = get_product_images(
@@ -229,7 +241,10 @@ def _check_and_save_image(session, img_data, index):
             if response.status_code == 200:
                 image = Image.open(BytesIO(response.content))
                 if match_background(pil_image=image):
-                    image.convert("RGB").save(f"images/{product_code}.jpg")
+                    ocr_text = extract_text_from_image(image)
+                    is_letters_only = bool(ocr_text) and ocr_text.isascii() and ocr_text.isalpha()
+                    suffix = "_bingo" if is_letters_only else ""
+                    image.convert("RGB").save(f"images/{product_code}{suffix}.jpg")
                     display(image)
                 elif save_not_matched:
                     image.convert("RGB").save(
@@ -261,6 +276,7 @@ def get_product_images(driver, product_codes: list, seen_urls=None):
         product_code = product_url[product_url.find("/product/") + len("/product/") :]
         product_code = product_code[: product_code.find("/")]
         driver.get(product_url)
+        timed_out = False
         try:
             WebDriverWait(driver, wait_timeout).until(
                 EC.presence_of_element_located(
@@ -268,7 +284,7 @@ def get_product_images(driver, product_codes: list, seen_urls=None):
                 )
             )
         except TimeoutException:
-            pass
+            timed_out = True
 
         pics = driver.find_elements(
             By.CSS_SELECTOR, "img.w-full[src*='digikala-products']"
@@ -280,7 +296,11 @@ def get_product_images(driver, product_codes: list, seen_urls=None):
                 seen_urls.add(src)
                 product_pics.append((product_code, src))
 
-        print(f"{len(product_pics)} new photos found for product {product_code}.")
+        status = " (timed out waiting for gallery)" if timed_out else ""
+        print(
+            f"{len(product_pics)} new photos found for product {product_code} "
+            f"({len(pics)} matched on page){status}."
+        )
         photo_list += product_pics
 
     if photo_list:
@@ -305,27 +325,38 @@ def get_product_images(driver, product_codes: list, seen_urls=None):
 
 
 # %% start
-verify_background_matcher()
+def main():
+    verify_background_matcher()
 
-options = Options()
-options.add_argument("--headless=new")
-options.page_load_strategy = "eager"
-driver = webdriver.Chrome(options=options)
-print("Headless Chrome Initialized")
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--blink-settings=imagesEnabled=false")
+    options.page_load_strategy = "eager"
+    driver = webdriver.Chrome(options=options)
+    print("Headless Chrome Initialized")
 
-product_codes, photo_list, loaded_images, unavailable_images = get_product_urls(
-    driver=driver,
-    dynamic_url=CONFIG["dynamic_url"],
-    num_pages=CONFIG["total_pages"],
-)
-# %% Clean up selenium driver
-driver.quit()
+    try:
+        product_codes, photo_list, loaded_images, unavailable_images = get_product_urls(
+            driver=driver,
+            dynamic_url=CONFIG["dynamic_url"],
+            num_pages=CONFIG["total_pages"],
+            start_page=CONFIG.get("start_page", 1),
+        )
+    finally:
+        driver.quit()
 
-# %% Print statistics
-print("Summary:")
-print(f"Total products found: {len(product_codes)}")
-print(f"Total product images: {len(photo_list)}")
-print(f"Images loaded:        {loaded_images}")
-print(f"Images not loaded:    {unavailable_images}")
+    print("Summary:")
+    print(f"Total products found: {len(product_codes)}")
+    print(f"Total product images: {len(photo_list)}")
+    print(f"Images loaded:        {loaded_images}")
+    print(f"Images not loaded:    {unavailable_images}")
+
+
+if __name__ == "__main__":
+    main()
 
 # %%
