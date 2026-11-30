@@ -1,0 +1,16 @@
+{
+  "dynamic_url": "https://www.digikala.com/search/?categories%5B0%5D=9463&categories%5B1%5D=10942&categories%5B2%5D=5604&categories%5B3%5D=11225&categories%5B4%5D=2402&categories%5B5%5D=10476&categories%5B6%5D=11112&categories%5B7%5D=11586&sort=7",
+  "start_page": 1,
+  "total_pages": 300,
+  "sleep_scroll_time": 1.0,
+  "total_scroll_time": 300,
+  "product_page_wait_timeout": 15,
+  "max_image_load_retries": 2,
+  "download_workers": 12,
+  "save_not_matched": false,
+  "ref_images_dir": "ref_images",
+  "bg_mean_dist_max": 45.0,
+  "bg_std_dist_max": 35.0,
+  "bg_h_ratio_min": 0.45,
+  "bg_v_ratio_min": 0.35
+}
